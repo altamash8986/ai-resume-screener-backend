@@ -1,15 +1,9 @@
-
-from sklearn.linear_model import LinearRegression
-import tempfile
-import matplotlib.patches as mpatches
 from sklearn.cluster import KMeans
 import numpy as np
 import matplotlib
-import seaborn as sns
 
 matplotlib.use("Agg")
 import io
-import os.path
 import re
 import base64
 from datetime import datetime
@@ -26,7 +20,7 @@ from spacy.matcher import PhraseMatcher
 import uvicorn
 from transformers import pipeline
 from sentence_transformers import SentenceTransformer, util
-from sklearn.linear_model import LinearRegression
+
 
 app = FastAPI()
 
@@ -47,7 +41,7 @@ app.add_middleware(
 try:
     ai_detector = pipeline("text-classification", model="roberta-base-openai-detector")
 except Exception as e:
-    print(f"Failed to load AI Plagiarism model: {e}")
+    print(f"Failed to load AI Authenticity Check: {e}")
     ai_detector = None
 
 try:
@@ -476,21 +470,6 @@ def generate_cluster_chart(report_data):
     return base64.b64encode(buffer.read()).decode()
 
 
-np.random.seed(42)
-final_scores = np.random.randint(40, 101, 1000)
-experience = np.random.randint(0, 16, 1000)
-salary = 25000 + final_scores * 400 + experience * 6000 + np.random.randint(-3000, 3000, 1000)
-x_train = np.column_stack((final_scores, experience))
-y_train = salary
-model = LinearRegression()
-model.fit(x_train, y_train)
-
-
-def predict_salary(final_score, exp_years):
-    prediction = model.predict([[final_score, exp_years]])
-    return f"₹{int(prediction[0]):,} per month"
-
-
 
 # API Endpoints are starting below
 @app.get("/")
@@ -498,8 +477,18 @@ def welcome():
     return {"message": "Ai Resume Screener is Running ✅"}
 
 
+MAX_FILES_PER_BATCH = 20
+MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024
+
+
+def _safe_excel_cell(val):
+    if isinstance(val, str) and val and val != "---" and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{val}"
+    return val
+
+
 @app.post("/analyze")
-async def process_resumes(
+def process_resumes(
         files: List[UploadFile] = File(...),
         hiring_strategy: str = Form("Balanced"),
         input_mode: str = Form("Use Job Role"),
@@ -509,18 +498,27 @@ async def process_resumes(
         cutoff_score: float = Form(0.0),
         report_scope: str = Form("All Resumes")
 ):
+    if len(files) > MAX_FILES_PER_BATCH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Maximum {MAX_FILES_PER_BATCH} resumes allowed per batch."
+        )
+
     try:
-        experience_level = float(experience_level)
-    except:
+        experience_level = max(0.0, float(experience_level))
+    except (ValueError, TypeError):
         experience_level = 0.0
 
     weights = HIRING_STRATEGIES.get(hiring_strategy, HIRING_STRATEGIES["Balanced"])
 
     if input_mode == "Use Job Role":
         skills_required = GET_DEFAULT_ROLES.get(role, [])
+        jd_text_for_sim = " ".join(skills_required)
     else:
+        jd_clean_input = jd_textbox.strip()
         all_skills = set(skill for skills in GET_DEFAULT_ROLES.values() for skill in skills)
-        skills_required = extract_skills_from_ner(jd_textbox.strip().lower(), list(all_skills))
+        skills_required = extract_skills_from_ner(jd_clean_input.lower(), list(all_skills))
+        jd_text_for_sim = jd_clean_input
 
     if not skills_required:
         raise HTTPException(status_code=400, detail="No skills found/selected for screening.")
@@ -529,22 +527,34 @@ async def process_resumes(
     skipped_files = []
 
     for file in files:
-        content = await file.read()
-        resume_text = extract_text_from_file(content, file.filename)
+        filename = (file.filename or "").strip()
+        if not filename:
+            continue
 
-        if "error reading file" in resume_text.lower() or "unsupported file" in resume_text.lower():
-            skipped_files.append(file.filename)
+        content = file.file.read(MAX_FILE_SIZE_BYTES + 1)
+        if not content or len(content) > MAX_FILE_SIZE_BYTES:
+            skipped_files.append(filename)
+            continue
+
+        try:
+            resume_text = extract_text_from_file(content, filename)
+        except Exception:
+            skipped_files.append(filename)
+            continue
+
+        text_check = resume_text.strip().lower()
+        if text_check.startswith("error reading file:") or text_check == "unsupported file format":
+            skipped_files.append(filename)
             continue
 
         email, phone, linkedin = extract_contact_info(resume_text)
         processed_text = resume_text.lower()
 
-        jd_sim = compute_similarity(" ".join(skills_required), processed_text)
+        jd_sim = compute_similarity(jd_text_for_sim, processed_text)
         fmt_score = analyze_formatting(processed_text)
 
-        
         matched_skills, missed_skills = smart_match(skills_required, processed_text)
-        skill_score = (len(matched_skills) / len(skills_required) * 100) if skills_required else 0
+        skill_score = (len(matched_skills) / len(skills_required)) * 100
 
         authenticity_flag = check_authenticity(processed_text, matched_skills, jd_sim)
         cert_score = min(len(extract_certifications(resume_text)) * 20, 100)
@@ -569,53 +579,61 @@ async def process_resumes(
         total_weight = w_skill + w_exp + w_cert + w_jd + w_fmt
 
         if total_weight == 0:
-            final_score = 0
+            final_score = 0.0
         else:
             final_score = (
-                                      w_skill * skill_score + w_exp * experience_score_val + w_cert * cert_score + w_jd * jd_sim + w_fmt * fmt_score) / total_weight
+                w_skill * skill_score
+                + w_exp * experience_score_val
+                + w_cert * cert_score
+                + w_jd * jd_sim
+                + w_fmt * fmt_score
+            ) / total_weight
 
-        if experience_level > 0 and total_months_int <= experience_level:
-            decision = f"❌ Rejected"
-            continue
+        if "Invalid Document" in authenticity_flag:
+            decision = "❌ Rejected (Invalid)"
+        elif experience_level > 0 and total_months_int < experience_level:
+            decision = "❌ Rejected (Experience)"
         elif final_score >= cutoff_score:
             decision = "✅ Selected"
         else:
             decision = "❌ Rejected"
 
         report_data.append({
-            "Resume": file.filename,
+            "Resume": filename,
             "Decision": decision,
             "Authenticity": authenticity_flag,
             "Final Score": round(final_score, 2),
             "Email": email,
             "Phone": phone,
+            "LinkedIn": linkedin,
             "skill_score": round(skill_score, 2),
             "experience_years": exp_display_str,
             "experience": round(experience_score_val, 2),
             "jd_sim": round(jd_sim, 2),
+            "fmt_score": round(fmt_score, 2),
             "cert_score": round(cert_score, 2),
             "Matched": ", ".join(matched_skills),
-            "Missed": ", ".join(missed_skills)
+            "Missed": ", ".join(missed_skills),
         })
+
+    report_data.sort(key=lambda x: x["Final Score"], reverse=True)
+    cluster_chart_base64 = generate_cluster_chart(report_data)
 
     if report_scope == "Selected Resumes Only":
         report_data = [r for r in report_data if "Selected" in r["Decision"]]
-    report_data.sort(key=lambda x: x["Final Score"], reverse=True)
 
-    df = pd.DataFrame(report_data)
     excel_base64 = ""
-    if not df.empty:
+    if report_data:
+        df = pd.DataFrame(report_data).apply(lambda col: col.map(_safe_excel_cell))
         with io.BytesIO() as buffer:
             df.to_excel(buffer, index=False)
             excel_base64 = base64.b64encode(buffer.getvalue()).decode()
-
-    cluster_chart_base64 = generate_cluster_chart(report_data)
 
     return {
         "results": report_data,
         "skipped": skipped_files,
         "excel_base64": excel_base64,
-        "cluster_chart": cluster_chart_base64
+        "cluster_chart": cluster_chart_base64,
     }
 
 
@@ -690,23 +708,6 @@ async def get_clusters(results: List[dict]):
     try:
         chart_base64 = generate_cluster_chart(results)
         return {"status": "success", "cluster_chart": chart_base64}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
-
-
-@app.post("/salary")
-async def get_salary_prediction(selected_results: List[dict]):
-    if not selected_results:
-        raise HTTPException(status_code=400, detail="No Selected candidate provided")
-    try:
-        updated_results = []
-        for candidate in selected_results:
-            score = candidate.get("Final Score", 0)
-            exp = candidate.get("experience", 0)
-            prediction = predict_salary(score, exp)
-            candidate["predicted_salary"] = prediction
-            updated_results.append(candidate)
-        return {"status": "success", "salary_data": updated_results}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
